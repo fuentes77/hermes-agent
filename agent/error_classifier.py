@@ -53,6 +53,9 @@ class FailoverReason(enum.Enum):
     # with actionable guidance instead of burning retries.
     ssl_cert_verification = "ssl_cert_verification"
 
+    # Numerical fault inside the provider's own inference run — retry
+    transient_generation_fault = "transient_generation_fault"  # NaN/inf in generation, reported as 400
+
     # Context / payload
     context_overflow = "context_overflow"  # Context too large — compress, not failover
     payload_too_large = "payload_too_large"  # 413 — compress payload
@@ -353,6 +356,20 @@ _CONTEXT_OVERFLOW_PATTERNS = [
     # allowed input length of 131040 tokens."  No other pattern in this list
     # matches that wording.  (port of anomalyco/opencode#37848)
     "maximum allowed input length",
+]
+
+# Numerical faults inside the provider's own forward pass. Fireworks
+# reports these as 400 + `invalid_request_error`, which is misleading: the
+# request is well-formed, the *server's* sampling run overflowed. The fault
+# depends on the sampled tokens, so the identical request usually succeeds
+# on the next attempt. Classifying it as a non-retryable format_error
+# killed the turn on the first hit (#34612).
+_GENERATION_FAULT_PATTERNS = [
+    "floating point nan",
+    "nan (not-a-number) is detected in generation",
+    "inf is detected in generation",
+    "probability tensor contains either `inf`",
+    "device-side assert triggered",
 ]
 
 # Model not found patterns
@@ -1487,6 +1504,17 @@ def _classify_400(
     result_fn,
 ) -> ClassifiedError:
     """Classify 400 Bad Request — context overflow, format error, or generic."""
+
+    # Server-side numerical fault dressed up as a client error. Checked
+    # FIRST because the message is unambiguous and the request itself is
+    # valid — every later branch would mis-diagnose it (Fireworks sets
+    # `code: invalid_request_error`, which reads as a format error).
+    if any(p in error_msg for p in _GENERATION_FAULT_PATTERNS):
+        return result_fn(
+            FailoverReason.transient_generation_fault,
+            retryable=True,
+            should_fallback=True,
+        )
 
     # Multimodal tool content rejected from 400.  Must be checked BEFORE
     # image_too_large because the recovery is different (strip image parts

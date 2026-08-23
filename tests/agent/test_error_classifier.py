@@ -57,6 +57,7 @@ class TestFailoverReason:
             "upstream_rate_limit",
             "overloaded", "server_error", "timeout",
             "ssl_cert_verification",
+            "transient_generation_fault",
             "context_overflow", "payload_too_large", "image_too_large",
             "model_not_found", "format_error",
             "invalid_encrypted_content",
@@ -521,6 +522,45 @@ class TestClassifyApiError:
 
 
 
+    def test_400_fireworks_nan_generation_fault_is_retryable(self):
+        """Fireworks reports a server-side NaN overflow as 400 + invalid_request_error.
+
+        The request is valid; the provider's own sampling run overflowed.
+        Retrying the identical request normally succeeds, so this must NOT
+        land in the non-retryable format_error bucket (#34612).
+        """
+        msg = (
+            "Floating point NaN (not-a-number) is detected in generation. "
+            "It's likely a model issue leading to overflow. Please contact "
+            "Fireworks if it's a Fireworks-hosted model or check your model "
+            "weights if it's a custom model."
+        )
+        e = MockAPIError(
+            msg,
+            status_code=400,
+            body={"error": {"object": "error", "type": "invalid_request_error",
+                            "code": "invalid_request_error", "message": msg}},
+        )
+        result = classify_api_error(e, approx_tokens=1000, context_length=200000)
+        assert result.reason == FailoverReason.transient_generation_fault
+        assert result.retryable is True
+        assert result.should_fallback is True
+
+    def test_400_nan_fault_wins_over_large_session_overflow_heuristic(self):
+        """A NaN fault on a big session is still a NaN fault, not an overflow."""
+        msg = "Floating point NaN (not-a-number) is detected in generation."
+        e = MockAPIError(msg, status_code=400,
+                         body={"error": {"message": msg}})
+        result = classify_api_error(e, approx_tokens=150000, context_length=200000)
+        assert result.reason == FailoverReason.transient_generation_fault
+
+    def test_400_inf_probability_tensor_is_retryable(self):
+        """vLLM-style sampler fault — same class of server-side numerical bug."""
+        msg = ("probability tensor contains either `inf`, `nan` or element < 0")
+        e = MockAPIError(msg, status_code=400, body={"error": {"message": msg}})
+        result = classify_api_error(e, approx_tokens=1000, context_length=200000)
+        assert result.reason == FailoverReason.transient_generation_fault
+        assert result.retryable is True
 
 
 
